@@ -147,12 +147,12 @@ object DefaultDelegatedRewardsConfigProvider extends DelegatedRewardsConfigProvi
         )
       ),
       AppEnvironment.Integrationnet -> List(),
-      AppEnvironment.Mainnet -> List(
+      AppEnvironment.Mainnet -> (List(
         OneTimeReward(mintEpoch1, wallet1, TransactionAmount(22_088_904_680_692_84L)),
         // 3_168_965_177_964_44L + 356_719_461_924_77L = 3_525_684_639_889_21L
         OneTimeReward(mintEpoch1, wallet23, TransactionAmount(3_525_684_639_889_21L)),
         OneTimeReward(mintEpoch1, wallet4, TransactionAmount(12_190_277_806_927_26L))
-      )
+      ) ++ DelegatedStakeRewardBackpay.oneTimeRewards)
     ),
     priceOracleEpoch = Map(
       AppEnvironment.Dev -> EpochProgress.MinValue,
