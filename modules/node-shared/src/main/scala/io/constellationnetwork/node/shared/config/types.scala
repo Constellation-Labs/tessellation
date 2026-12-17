@@ -41,7 +41,11 @@ object types {
     fixingDataApplicationFeeValidation: Map[AppEnvironment, SnapshotOrdinal],
     fixingFeeTransactionBalanceOverflow: Map[AppEnvironment, SnapshotOrdinal] = Map.empty,
     preventingAllowSpendResurrection: Map[AppEnvironment, SnapshotOrdinal] = Map.empty,
-    fixingGlobalAllowSpendExpiration: Map[AppEnvironment, SnapshotOrdinal] = Map.empty
+    fixingGlobalAllowSpendExpiration: Map[AppEnvironment, SnapshotOrdinal] = Map.empty,
+    // At/after this ordinal delegated stake withdrawals unlock after 1 epoch, withdrawal rewards are paid once per
+    // token lock and summed per address, and a token lock backing several withdrawals is credited once.
+    // A missing environment entry keeps the legacy behavior.
+    immediateDelegatedStakeWithdrawal: Map[AppEnvironment, SnapshotOrdinal] = Map.empty
   )
 
   case class MetagraphsSyncConfig(

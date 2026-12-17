@@ -28,7 +28,11 @@ import io.constellationnetwork.ext.cats.syntax.next.catsSyntaxNext
 import io.constellationnetwork.json.JsonSerializer
 import io.constellationnetwork.kryo.KryoSerializer
 import io.constellationnetwork.node.shared.config.types._
-import io.constellationnetwork.node.shared.config.{DefaultDelegatedRewardsConfigProvider, DelegatedRewardsConfigProvider}
+import io.constellationnetwork.node.shared.config.{
+  DefaultDelegatedRewardsConfigProvider,
+  DelegatedRewardsConfigProvider,
+  DelegatedStakeRewardBackpay
+}
 import io.constellationnetwork.node.shared.domain.block.processing._
 import io.constellationnetwork.node.shared.domain.delegatedStake.{
   UpdateDelegatedStakeAcceptanceManager,
@@ -363,7 +367,8 @@ object GlobalSnapshotConsensusFunctionsSuite extends MutableIOSuite with Checker
     allowSpendBlockAcceptanceManager: AllowSpendBlockAcceptanceManager[IO] = asbam,
     environment: AppEnvironment = Dev,
     configProvider: DelegatedRewardsConfigProvider = delegatedRewardsConfigProvider,
-    withdrawalDelay: EpochProgress = EpochProgress(136080L)
+    withdrawalDelay: EpochProgress = EpochProgress(136080L),
+    immediateWithdrawal: Map[AppEnvironment, SnapshotOrdinal] = Map.empty
   )(
     implicit sp: SecurityProvider[IO],
     h: Hasher[IO],
@@ -390,7 +395,8 @@ object GlobalSnapshotConsensusFunctionsSuite extends MutableIOSuite with Checker
           Map.empty,
           Map.empty,
           Map.empty,
-          Map.empty
+          Map.empty,
+          immediateDelegatedStakeWithdrawal = immediateWithdrawal
         ),
         MetagraphsSyncConfig(PosInt(100)),
         environment,
@@ -414,7 +420,8 @@ object GlobalSnapshotConsensusFunctionsSuite extends MutableIOSuite with Checker
     environment: AppEnvironment = Dev,
     rewards: DelegatedRewardsDistributor[IO] = delegatorRewards,
     configProvider: DelegatedRewardsConfigProvider = delegatedRewardsConfigProvider,
-    withdrawalDelay: EpochProgress = EpochProgress(136080L)
+    withdrawalDelay: EpochProgress = EpochProgress(136080L),
+    immediateWithdrawal: Map[AppEnvironment, SnapshotOrdinal] = Map.empty
   )(
     implicit ks: KryoSerializer[IO],
     j: JsonSerializer[IO],
@@ -423,7 +430,7 @@ object GlobalSnapshotConsensusFunctionsSuite extends MutableIOSuite with Checker
     m: Metrics[IO]
   ): GlobalSnapshotConsensusFunctions[IO] = {
     val snapshotAcceptanceManager =
-      mkGlobalSnapshotAcceptanceManager(allowSpendBlockAcceptanceManager, environment, configProvider, withdrawalDelay)
+      mkGlobalSnapshotAcceptanceManager(allowSpendBlockAcceptanceManager, environment, configProvider, withdrawalDelay, immediateWithdrawal)
 
     val feeCalculator = new SnapshotBinaryFeeCalculator[IO] {
       override def calculateFee(
@@ -1164,6 +1171,356 @@ object GlobalSnapshotConsensusFunctionsSuite extends MutableIOSuite with Checker
           }
       }
     } yield expectations.reduce(_ and _)
+  }
+
+  test("immediate withdrawal gate: production and replay agree across the gate and every withdrawal is settled once") { res =>
+    implicit val (_, ks, j, h, sp, m) = res
+    implicit val hs = HasherSelector.forSyncAlwaysCurrent(h)
+    val activation = DefaultDelegatedRewardsConfigProvider.mainnetMetanomicsV2Epoch
+    val legacyDelay = EpochProgress(27914L)
+    val gate = SnapshotOrdinal.unsafeApply(5000L)
+    val withdrawalEpoch = activation
+    def ep(offset: Long) = EpochProgress(NonNegLong.unsafeFrom(withdrawalEpoch.value.value + offset))
+
+    for {
+      operatorKey <- KeyPairGenerator.makeKeyPair[IO]
+      delegatorKey <- KeyPairGenerator.makeKeyPair[IO]
+      otherNodeKey <- KeyPairGenerator.makeKeyPair[IO]
+      operator = operatorKey.getPublic.toAddress
+      delegator = delegatorKey.getPublic.toAddress
+      node = PeerId.fromPublic(operatorKey.getPublic)
+      otherNode = PeerId.fromPublic(otherNodeKey.getPublic)
+      config = DelegatedRewardsConfig(
+        flatInflationRate = NonNegFraction.zero,
+        emissionConfig = Map(AppEnvironment.Mainnet -> { _: EpochProgress =>
+          EmissionConfigEntry(
+            epochsPerYear = PosLong(1L),
+            asOfEpoch = EpochProgress.MinValue,
+            iTarget = NonNegFraction.unsafeFrom(2, 100),
+            iInitial = NonNegFraction.unsafeFrom(2, 100),
+            lambda = NonNegFraction.zero,
+            iImpact = NonNegFraction.zero,
+            totalSupply = Amount(500000L),
+            dagPrices = SortedMap(EpochProgress.MinValue -> NonNegFraction.one),
+            epochsPerMonth = NonNegLong(1L),
+            ledgerSupply = true
+          )
+        }),
+        percentDistribution = Map(AppEnvironment.Mainnet -> { _: EpochProgress =>
+          DefaultDelegatedRewardsConfigProvider.metanomicsV2DistributionProgram
+        }),
+        oneTimeRewards = Map(AppEnvironment.Mainnet -> List.empty),
+        priceOracleEpoch = Map(AppEnvironment.Mainnet -> EpochProgress.MaxValue)
+      )
+      provider = new DelegatedRewardsConfigProvider { def getConfig(): DelegatedRewardsConfig = config }
+      rewards = GlobalDelegatedRewardsDistributor.make[IO](AppEnvironment.Mainnet, config)
+      // L1 100, L2 600, L3 50 back pending withdrawals; L4 1000 backs an active stake. L3 backs two withdrawals.
+      locks <- List(100L, 600L, 50L, 1000L).traverse { amount =>
+        Signed
+          .forAsyncHasher[IO, TokenLock](
+            TokenLock(delegator, TokenLockAmount(PosLong.unsafeFrom(amount)), TokenLockFee(0L), TokenLockReference.empty, None, None),
+            delegatorKey
+          )
+          .flatMap(_.toHashed)
+      }
+      l1 = locks(0)
+      l2 = locks(1)
+      l3 = locks(2)
+      l4 = locks(3)
+      mkStake = (lock: Hashed[TokenLock], target: PeerId) =>
+        Signed.forAsyncHasher[IO, UpdateDelegatedStake.Create](
+          UpdateDelegatedStake.Create(
+            delegator,
+            target,
+            DelegatedStakeAmount(NonNegLong.unsafeFrom(lock.signed.value.amount.value.value)),
+            tokenLockRef = lock.hash
+          ),
+          delegatorKey
+        )
+      s1 <- mkStake(l1, node)
+      s2 <- mkStake(l2, otherNode)
+      s3a <- mkStake(l3, node)
+      s3b <- mkStake(l3, otherNode)
+      s4 <- mkStake(l4, node)
+      parameters <- Signed.forAsyncHasher[IO, UpdateNodeParameters](
+        UpdateNodeParameters(
+          operator,
+          DelegatedStakeRewardParameters(RewardFraction(10_000_000)),
+          NodeMetadataParameters("", ""),
+          UpdateNodeParametersReference.empty
+        ),
+        operatorKey
+      )
+      withdrawal = (stake: Signed[UpdateDelegatedStake.Create], reward: Long) =>
+        PendingDelegatedStakeWithdrawal(stake, Balance(NonNegLong.unsafeFrom(reward)), SnapshotOrdinal.unsafeApply(1L), withdrawalEpoch)
+      info = GlobalSnapshotInfo.empty.copy(
+        balances = SortedMap(delegator -> Balance(10000L), operator -> Balance(1000000L)),
+        activeTokenLocks = Some(SortedMap(delegator -> SortedSet.from(locks.map(_.signed)))),
+        activeDelegatedStakes =
+          Some(SortedMap(delegator -> SortedSet(DelegatedStakeRecord(s4, SnapshotOrdinal.unsafeApply(1L), Balance(5L))))),
+        delegatedStakesWithdrawals = Some(
+          SortedMap(
+            delegator -> SortedSet(withdrawal(s1, 1350L), withdrawal(s2, 2000L), withdrawal(s3a, 700L), withdrawal(s3b, 500L))
+          )
+        ),
+        updateNodeParameters = Some(SortedMap(node.toId -> (parameters -> SnapshotOrdinal.unsafeApply(1L))))
+      )
+      gates = Map[AppEnvironment, SnapshotOrdinal](AppEnvironment.Mainnet -> gate)
+      consensus = mkGlobalSnapshotConsensusFunctions(
+        environment = AppEnvironment.Mainnet,
+        rewards = rewards,
+        configProvider = provider,
+        withdrawalDelay = legacyDelay,
+        immediateWithdrawal = gates
+      )
+      acceptance = mkGlobalSnapshotAcceptanceManager(
+        environment = AppEnvironment.Mainnet,
+        configProvider = provider,
+        withdrawalDelay = legacyDelay,
+        immediateWithdrawal = gates
+      )
+      recreation = GlobalSnapshotContextFunctions
+        .make[IO](acceptance, updateDelegatedStakeAcceptanceManager, legacyDelay, SnapshotOrdinal.MinValue, SnapshotOrdinal.MinValue)
+      supplyBefore <- CurrentDagSupply.calculate(info).liftTo[IO]
+      // (ordinal, epoch, trigger, expected outcome)
+      cases = List(
+        ("below the gate, inside the legacy wait", gate.value.value - 1L, ep(10L), TimeTrigger: ConsensusTrigger, "pending"),
+        ("below the gate, event trigger", gate.value.value - 1L, ep(10L), EventTrigger: ConsensusTrigger, "pending"),
+        (
+          "below the gate, legacy wait over (legacy bugs kept)",
+          gate.value.value - 1L,
+          ep(27914L),
+          EventTrigger: ConsensusTrigger,
+          "legacy"
+        ),
+        ("at the gate", gate.value.value, ep(10L), TimeTrigger: ConsensusTrigger, "fixed"),
+        ("at the gate, event trigger", gate.value.value, ep(10L), EventTrigger: ConsensusTrigger, "fixed"),
+        ("above the gate", gate.value.value + 1L, ep(10L), TimeTrigger: ConsensusTrigger, "fixed"),
+        // A withdrawal is released once the epoch has advanced 1 past its acceptance epoch, so an event-triggered
+        // snapshot in the acceptance epoch keeps it pending at and after the gate; the next epoch releases it.
+        ("at the gate, event trigger in the acceptance epoch", gate.value.value, ep(0L), EventTrigger: ConsensusTrigger, "pending"),
+        ("above the gate, event trigger in the acceptance epoch", gate.value.value + 1L, ep(0L), EventTrigger: ConsensusTrigger, "pending"),
+        ("at the gate, first epoch after acceptance", gate.value.value, ep(1L), TimeTrigger: ConsensusTrigger, "fixed"),
+        ("above the gate, event trigger one epoch after acceptance", gate.value.value + 1L, ep(1L), EventTrigger: ConsensusTrigger, "fixed")
+      )
+      expectations <- cases.traverse {
+        case (label, ordinalValue, epoch, trigger, outcome) =>
+          val ordinal = SnapshotOrdinal.unsafeApply(ordinalValue)
+          val previousEpoch = if (trigger == TimeTrigger) EpochProgress(NonNegLong.unsafeFrom(epoch.value.value - 1L)) else epoch
+          for {
+            genesis <- GlobalIncrementalSnapshot.fromGlobalSnapshot[IO](GlobalSnapshot.mkGenesis(Map.empty, previousEpoch))
+            previousOrdinal = SnapshotOrdinal(NonNegLong.unsafeFrom(ordinalValue - 1L))
+            previousProof <- info.stateProof[IO](previousOrdinal)
+            previous <- Signed
+              .forAsyncHasher[IO, GlobalIncrementalSnapshot](
+                genesis.copy(ordinal = previousOrdinal, stateProof = previousProof),
+                operatorKey
+              )
+            proposal <- consensus.createProposalArtifact(
+              previousOrdinal,
+              previous,
+              info,
+              h,
+              trigger,
+              Set.empty,
+              Set(node),
+              _ => None.pure[IO]
+            )
+            (artifact, producedInfo, _) = proposal
+            signedArtifact <- Signed.forAsyncHasher[IO, GlobalIncrementalSnapshot](artifact, operatorKey)
+            replayedInfo <- recreation.createContext(info, previous, signedArtifact, _ => None.pure[IO])
+            replayedProof <- replayedInfo.stateProof[IO](ordinal)
+            producedHash <- h.hash(producedInfo)
+            replayedHash <- h.hash(replayedInfo)
+            supplyAfter <- CurrentDagSupply.calculate(producedInfo).liftTo[IO]
+          } yield {
+            val delegatorPayouts = artifact.rewards.toList.filter(_.destination == delegator).map(_.amount.value.value)
+            val delegatorBalance = producedInfo.balances.get(delegator).map(_.value.value).getOrElse(0L)
+            val pending = producedInfo.delegatedStakesWithdrawals.flatMap(_.get(delegator)).map(_.size).getOrElse(0)
+            val delegatorLocks = producedInfo.activeTokenLocks.flatMap(_.get(delegator)).map(_.size).getOrElse(0)
+            val supplyDelta = supplyAfter.value.value - supplyBefore.value.value
+            val outcomeChecks = outcome match {
+              case "pending" =>
+                expect(delegatorPayouts.isEmpty, s"$label: nothing is paid")
+                  .and(expect(pending == 4, s"$label: all four withdrawals stay pending"))
+                  .and(expect(delegatorBalance == 10000L, s"$label: balance unchanged"))
+              case "legacy" =>
+                expect
+                  .same(List(2000L), delegatorPayouts)
+                  .and(expect(delegatorBalance == 10000L + 100L + 600L + 50L + 50L + 2000L, s"$label: double unlock and one reward"))
+                  .and(
+                    expect(supplyDelta == 50L - 1350L - 700L - 500L, s"$label: supply changes by the double credit minus dropped rewards")
+                  )
+              case _ =>
+                expect
+                  .same(List(1350L + 2000L + 700L), delegatorPayouts)
+                  .and(
+                    expect(delegatorBalance == 10000L + 100L + 600L + 50L + 1350L + 2000L + 700L, s"$label: principal once, rewards summed")
+                  )
+                  .and(expect(pending == 0, s"$label: every pending withdrawal is released"))
+                  .and(expect(delegatorLocks == 1, s"$label: only the active stake's lock remains"))
+                  .and(
+                    if (trigger == EventTrigger)
+                      expect(supplyDelta == -500L, s"$label: only the duplicate reward on the shared lock leaves supply")
+                    else success
+                  )
+            }
+            expect(replayedInfo == producedInfo, s"$label: replay equals production")
+              .and(expect(replayedProof == artifact.stateProof, s"$label: replayed state proof equals the signed proof"))
+              .and(expect(replayedHash == producedHash, s"$label: full state encoding matches"))
+              .and(outcomeChecks)
+          }
+      }
+    } yield expectations.reduce(_ and _)
+  }
+
+  // The gate snapshot built on real mainnet state. Runs only when MAINNET_COMBINED_JSON points
+  // at a `/global-snapshots/latest/combined` download. MAINNET_ALL_STAKES_WITHDRAWN=true first moves every active stake
+  // into a pending withdrawal from the previous epoch, so the gate snapshot releases all of them at once.
+  test("immediate withdrawal gate on real mainnet state") { res =>
+    implicit val (_, ks, j, h, sp, m) = res
+    implicit val hs = HasherSelector.forSyncAlwaysCurrent(h)
+    val path = Option(System.getenv("MAINNET_COMBINED_JSON"))
+    val allStakes = Option(System.getenv("MAINNET_ALL_STAKES_WITHDRAWN")).contains("true")
+    for {
+      _ <- ignore("MAINNET_COMBINED_JSON not set").whenA(path.isEmpty)
+      raw <- IO.blocking(new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path.get)), "UTF-8"))
+      combined <- IO.fromEither(io.circe.parser.decode[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)](raw))
+      (lastArtifact, loadedInfo) = combined
+      keyPair <- KeyPairGenerator.makeKeyPair[IO]
+      node = PeerId.fromPublic(keyPair.getPublic)
+      info =
+        if (!allStakes) loadedInfo
+        else {
+          val moved = loadedInfo.activeDelegatedStakes.getOrElse(SortedMap.empty[Address, SortedSet[DelegatedStakeRecord]]).map {
+            case (address, records) =>
+              address -> records.map(r => PendingDelegatedStakeWithdrawal(r.event, r.rewards, r.createdAt, lastArtifact.epochProgress))
+          }
+          val existing =
+            loadedInfo.delegatedStakesWithdrawals.getOrElse(SortedMap.empty[Address, SortedSet[PendingDelegatedStakeWithdrawal]])
+          loadedInfo.copy(
+            activeDelegatedStakes = Some(SortedMap.empty),
+            delegatedStakesWithdrawals = Some(existing |+| moved)
+          )
+        }
+      gate = lastArtifact.ordinal.next
+      gates = Map[AppEnvironment, SnapshotOrdinal](AppEnvironment.Mainnet -> gate)
+      config = DefaultDelegatedRewardsConfigProvider.getConfig()
+      rewards = GlobalDelegatedRewardsDistributor.make[IO](AppEnvironment.Mainnet, config)
+      legacyDelay = EpochProgress(27914L)
+      consensus = mkGlobalSnapshotConsensusFunctions(
+        environment = AppEnvironment.Mainnet,
+        rewards = rewards,
+        configProvider = DefaultDelegatedRewardsConfigProvider,
+        withdrawalDelay = legacyDelay,
+        immediateWithdrawal = gates
+      )
+      acceptance = mkGlobalSnapshotAcceptanceManager(
+        environment = AppEnvironment.Mainnet,
+        configProvider = DefaultDelegatedRewardsConfigProvider,
+        withdrawalDelay = legacyDelay,
+        immediateWithdrawal = gates
+      )
+      recreation = GlobalSnapshotContextFunctions
+        .make[IO](acceptance, updateDelegatedStakeAcceptanceManager, legacyDelay, SnapshotOrdinal.MinValue, SnapshotOrdinal.MinValue)
+      started <- IO.monotonic
+      proposal <- consensus.createProposalArtifact(
+        lastArtifact.ordinal,
+        lastArtifact,
+        info,
+        h,
+        TimeTrigger,
+        Set.empty,
+        Set(node),
+        _ => None.pure[IO]
+      )
+      built <- IO.monotonic
+      (artifact, producedInfo, _) = proposal
+      signedArtifact <- Signed.forAsyncHasher[IO, GlobalIncrementalSnapshot](artifact, keyPair)
+      replayedInfo <- recreation.createContext(info, lastArtifact, signedArtifact, _ => None.pure[IO])
+      replayed <- IO.monotonic
+      replayedProof <- replayedInfo.stateProof[IO](artifact.ordinal)
+      artifactJson = io.circe.Encoder[GlobalIncrementalSnapshot].apply(artifact).noSpaces
+      supplyBefore <- CurrentDagSupply.calculate(info).liftTo[IO]
+      supplyAfter <- CurrentDagSupply.calculate(producedInfo).liftTo[IO]
+      released = info.delegatedStakesWithdrawals.getOrElse(SortedMap.empty[Address, SortedSet[PendingDelegatedStakeWithdrawal]])
+      remaining = producedInfo.delegatedStakesWithdrawals.map(_.values.map(_.size).sum).getOrElse(0)
+      report = Map(
+        "allStakesWithdrawn" -> allStakes.toString,
+        "lastOrdinal" -> lastArtifact.ordinal.value.value.toString,
+        "pendingBefore" -> released.values.map(_.size).sum.toString,
+        "pendingAfter" -> remaining.toString,
+        "rewardTxs" -> artifact.rewards.size.toString,
+        "artifactJsonBytes" -> artifactJson.length.toString,
+        "buildMillis" -> (built - started).toMillis.toString,
+        "replayMillis" -> (replayed - built).toMillis.toString,
+        "supplyBefore" -> supplyBefore.value.value.toString,
+        "supplyAfter" -> supplyAfter.value.value.toString
+      )
+      _ <- IO.blocking {
+        val out = Option(System.getenv("MAINNET_REPORT_DIR")).getOrElse("/tmp")
+        val name = if (allStakes) "stage3-all-stakes" else "stage3-pending"
+        java.nio.file.Files.write(
+          java.nio.file.Paths.get(s"$out/$name-report.json"),
+          io.circe.Encoder[Map[String, String]].apply(report).spaces2.getBytes("UTF-8")
+        )
+        java.nio.file.Files.write(
+          java.nio.file.Paths.get(s"$out/$name-info.json"),
+          io.circe.Encoder[GlobalSnapshotInfo].apply(producedInfo).noSpaces.getBytes("UTF-8")
+        )
+        java.nio.file.Files.write(java.nio.file.Paths.get(s"$out/$name-artifact.json"), artifactJson.getBytes("UTF-8"))
+      }
+    } yield
+      expect(replayedInfo == producedInfo, "replay equals production on mainnet state")
+        .and(expect(replayedProof == artifact.stateProof, "replayed state proof equals the produced proof"))
+        .and(expect(remaining == 0, "every pending withdrawal is released at the gate"))
+  }
+
+  // Back-pay on real mainnet state: the same snapshot is built twice, without and with the back-pay list moved to its
+  // epoch. Rewards must differ by exactly the listed amount for each listed address and by nothing for anyone else.
+  test("reward back-pay on real mainnet state pays every listed address exactly its amount") { res =>
+    implicit val (_, ks, j, h, sp, m) = res
+    implicit val hs = HasherSelector.forSyncAlwaysCurrent(h)
+    val path = Option(System.getenv("MAINNET_COMBINED_JSON"))
+    for {
+      _ <- ignore("MAINNET_COMBINED_JSON not set").whenA(path.isEmpty)
+      raw <- IO.blocking(new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path.get)), "UTF-8"))
+      combined <- IO.fromEither(io.circe.parser.decode[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)](raw))
+      (lastArtifact, info) = combined
+      keyPair <- KeyPairGenerator.makeKeyPair[IO]
+      node = PeerId.fromPublic(keyPair.getPublic)
+      epoch = lastArtifact.epochProgress.next
+      baseConfig = DefaultDelegatedRewardsConfigProvider.getConfig()
+      backpay = DelegatedStakeRewardBackpay.oneTimeRewards.map(_.copy(epoch = epoch))
+      withBackpayConfig = baseConfig.copy(oneTimeRewards =
+        baseConfig.oneTimeRewards.updated(
+          AppEnvironment.Mainnet,
+          baseConfig.oneTimeRewards.getOrElse(AppEnvironment.Mainnet, List.empty) ++ backpay
+        )
+      )
+      withBackpayProvider = new DelegatedRewardsConfigProvider { def getConfig(): DelegatedRewardsConfig = withBackpayConfig }
+      build = (config: DelegatedRewardsConfig, provider: DelegatedRewardsConfigProvider) =>
+        mkGlobalSnapshotConsensusFunctions(
+          environment = AppEnvironment.Mainnet,
+          rewards = GlobalDelegatedRewardsDistributor.make[IO](AppEnvironment.Mainnet, config),
+          configProvider = provider,
+          withdrawalDelay = EpochProgress(27914L)
+        ).createProposalArtifact(lastArtifact.ordinal, lastArtifact, info, h, TimeTrigger, Set.empty, Set(node), _ => None.pure[IO])
+      without <- build(baseConfig, DefaultDelegatedRewardsConfigProvider)
+      withIt <- build(withBackpayConfig, withBackpayProvider)
+      paid = (a: GlobalIncrementalSnapshot) => a.rewards.toList.groupMapReduce(_.destination)(_.amount.value.value)(_ + _)
+      before = paid(without._1)
+      after = paid(withIt._1)
+      addresses = before.keySet ++ after.keySet
+      diff = addresses.toList.map(a => a -> (after.getOrElse(a, 0L) - before.getOrElse(a, 0L))).filter(_._2 != 0L).toMap
+      expected = DelegatedStakeRewardBackpay.oneTimeRewards.map(r => r.address -> r.amount.value.value).toMap
+      supplyWithout <- CurrentDagSupply.calculate(without._2).liftTo[IO]
+      supplyWith <- CurrentDagSupply.calculate(withIt._2).liftTo[IO]
+    } yield
+      expect
+        .same(expected, diff)
+        .and(expect.same(DelegatedStakeRewardBackpay.totalDatum, supplyWith.value.value - supplyWithout.value.value))
+        .and(expect(expected.size == DelegatedStakeRewardBackpay.oneTimeRewards.size, "one entry per address"))
   }
 
 }

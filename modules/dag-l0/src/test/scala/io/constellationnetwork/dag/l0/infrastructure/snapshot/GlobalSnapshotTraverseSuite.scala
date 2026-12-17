@@ -517,6 +517,11 @@ object GlobalSnapshotTraverseSuite extends MutableIOSuite with Checkers {
 //      )
 //  }
 
+  // Acceptance records TransactionReference.empty for an address that has only received; the generator's lastTxns
+  // covers senders only, so recipient-only addresses are left out of the comparison.
+  private def senderTxRefs(refs: SortedMap[Address, TransactionReference]): SortedMap[Address, TransactionReference] =
+    refs.filterNot { case (_, ref) => ref == TransactionReference.empty }
+
   test("computed state contains last refs and preserve total amount of balances when no fees or rewards ") {
     case (ks, h, j, sp, m2, random) =>
       implicit val (a, b, c, d, m) = (ks, j, sp, random, m2)
@@ -542,7 +547,8 @@ object GlobalSnapshotTraverseSuite extends MutableIOSuite with Checkers {
 
             lastTxns.traverse(TransactionReference.of(_))
           }
-        } yield expect.eql((info.lastTxRefs, Amount(NonNegLong.unsafeFrom(addresses.size * 1000L))), (lastTxRefs, totalBalance))
+        } yield
+          expect.eql((senderTxRefs(info.lastTxRefs), Amount(NonNegLong.unsafeFrom(addresses.size * 1000L))), (lastTxRefs, totalBalance))
 
       }
   }
@@ -572,7 +578,10 @@ object GlobalSnapshotTraverseSuite extends MutableIOSuite with Checkers {
             lastTxns.traverse(TransactionReference.of(_))
           }
         } yield
-          expect.eql((info.lastTxRefs, Amount(NonNegLong.unsafeFrom(addresses.size * 1000L - txnsSize * 1L))), (lastTxRefs, totalBalance))
+          expect.eql(
+            (senderTxRefs(info.lastTxRefs), Amount(NonNegLong.unsafeFrom(addresses.size * 1000L - txnsSize * 1L))),
+            (lastTxRefs, totalBalance)
+          )
 
       }
   }

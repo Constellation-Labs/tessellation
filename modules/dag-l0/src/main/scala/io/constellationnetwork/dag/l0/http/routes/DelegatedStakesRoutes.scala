@@ -9,13 +9,18 @@ import scala.math.BigDecimal.RoundingMode
 
 import io.constellationnetwork.dag.l0.domain.delegatedStake.{CreateDelegatedStakeOutput, DelegatedStakeOutput, WithdrawDelegatedStakeOutput}
 import io.constellationnetwork.env.AppEnvironment
+import io.constellationnetwork.ext.cats.syntax.next._
 import io.constellationnetwork.ext.http4s.AddressVar
 import io.constellationnetwork.kernel._
 import io.constellationnetwork.node.shared.config.types.{DelegatedRewardsConfig, EmissionConfigEntry}
 import io.constellationnetwork.node.shared.domain.delegatedStake.UpdateDelegatedStakeValidator
 import io.constellationnetwork.node.shared.domain.node.NodeStorage
 import io.constellationnetwork.node.shared.domain.snapshot.storage.SnapshotStorage
-import io.constellationnetwork.node.shared.infrastructure.snapshot.{CurrentDagSupply, DelegatedRewardsDistributor}
+import io.constellationnetwork.node.shared.infrastructure.snapshot.{
+  CurrentDagSupply,
+  DelegatedRewardsDistributor,
+  GlobalSnapshotAcceptanceManager
+}
 import io.constellationnetwork.routes.internal._
 import io.constellationnetwork.schema.ID.Id
 import io.constellationnetwork.schema._
@@ -50,7 +55,8 @@ final case class DelegatedStakesRoutes[F[_]: Async: Hasher](
   snapshotStorage: SnapshotStorage[F, GlobalIncrementalSnapshot, GlobalSnapshotInfo],
   nodeStorage: NodeStorage[F],
   withdrawalTimeLimit: EpochProgress,
-  delegatedRewardsDistributor: DelegatedRewardsDistributor[F]
+  delegatedRewardsDistributor: DelegatedRewardsDistributor[F],
+  immediateWithdrawalOrdinal: SnapshotOrdinal = SnapshotOrdinal.unsafeApply(Long.MaxValue)
 ) extends Http4sDsl[F]
     with PublicRoutes[F] {
 
@@ -60,7 +66,13 @@ final case class DelegatedStakesRoutes[F[_]: Async: Hasher](
 
   protected val prefixPath: InternalUrlPrefix = "/delegated-stakes"
 
-  private def getDelegatedStakesInfo(address: Address, info: GlobalSnapshotInfo): F[DelegatedStakesInfo] = {
+  private def getDelegatedStakesInfo(address: Address, info: GlobalSnapshotInfo, ordinal: SnapshotOrdinal): F[DelegatedStakesInfo] = {
+    // The next snapshot decides release, so report the limit that applies to it.
+    val effectiveWithdrawalTimeLimit = GlobalSnapshotAcceptanceManager.delegatedStakeWithdrawalTimeLimitFor(
+      ordinal.next,
+      immediateWithdrawalOrdinal,
+      withdrawalTimeLimit
+    )
     val lastStakes: SortedSet[DelegatedStakeRecord] =
       info.activeDelegatedStakes
         .getOrElse(SortedMap.empty[Address, SortedSet[DelegatedStakeRecord]])
@@ -126,7 +138,7 @@ final case class DelegatedStakesRoutes[F[_]: Async: Hasher](
               fee = stake.fee,
               hash = delegatedStakeRef.hash,
               withdrawalStartEpoch = epochProgress.some,
-              withdrawalEndEpoch = (epochProgress |+| withdrawalTimeLimit).some,
+              withdrawalEndEpoch = (epochProgress |+| effectiveWithdrawalTimeLimit).some,
               rewardAmount = rewardsBalance,
               totalBalance = total
             )
@@ -361,8 +373,8 @@ final case class DelegatedStakesRoutes[F[_]: Async: Hasher](
 
     case GET -> Root / AddressVar(address) / "info" =>
       snapshotStorage.head.flatMap {
-        case Some((_, info)) =>
-          Ok(getDelegatedStakesInfo(address, info))
+        case Some((snapshot, info)) =>
+          Ok(getDelegatedStakesInfo(address, info, snapshot.ordinal))
         case None => ServiceUnavailable()
       }
 

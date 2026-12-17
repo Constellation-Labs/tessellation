@@ -103,9 +103,30 @@ trait GlobalSnapshotAcceptanceManager[F[_]] {
       SortedMap[PeerId, Map[Address, Amount]]
     )
   ]
+
+  /** First ordinal of the immediate delegated stake withdrawal rules (Long.MaxValue when not configured). */
+  def immediateDelegatedStakeWithdrawalOrdinal: SnapshotOrdinal
+
+  /** Epochs a delegated stake withdrawal waits before it is released, for the snapshot at `ordinal`. */
+  def delegatedStakeWithdrawalTimeLimit(ordinal: SnapshotOrdinal): EpochProgress
 }
 
 object GlobalSnapshotAcceptanceManager {
+
+  val ImmediateDelegatedStakeWithdrawalTimeLimit: EpochProgress = EpochProgress(NonNegLong(1L))
+
+  /** Withdrawal time limit for the snapshot at `ordinal`: the legacy limit below the gate, 1 epoch at/after it. */
+  def delegatedStakeWithdrawalTimeLimitFor(
+    ordinal: SnapshotOrdinal,
+    immediateWithdrawalOrdinal: SnapshotOrdinal,
+    legacyWithdrawalTimeLimit: EpochProgress
+  ): EpochProgress =
+    if (ordinal >= immediateWithdrawalOrdinal) ImmediateDelegatedStakeWithdrawalTimeLimit else legacyWithdrawalTimeLimit
+
+  /** At/after the immediate withdrawal gate a token lock released by several withdrawals in one snapshot is unlocked (and credited) once.
+    */
+  def deduplicateTokenUnlocks(unlocks: Map[Address, List[TokenUnlock]]): Map[Address, List[TokenUnlock]] =
+    unlocks.view.mapValues(_.distinctBy(_.tokenLockRef)).toMap
 
   case object InvalidMerkleTree extends NoStackTrace
 
@@ -184,6 +205,16 @@ object GlobalSnapshotAcceptanceManager {
     withdrawalTimeLimit: EpochProgress
   ) = new GlobalSnapshotAcceptanceManager[F] {
     val logger = Slf4jLogger.getLoggerFromName[F](this.getClass.getName)
+
+    val immediateDelegatedStakeWithdrawalOrdinal: SnapshotOrdinal =
+      fieldsAddedOrdinals.immediateDelegatedStakeWithdrawal.getOrElse(environment, SnapshotOrdinal.unsafeApply(Long.MaxValue))
+
+    def delegatedStakeWithdrawalTimeLimit(ordinal: SnapshotOrdinal): EpochProgress =
+      GlobalSnapshotAcceptanceManager.delegatedStakeWithdrawalTimeLimitFor(
+        ordinal,
+        immediateDelegatedStakeWithdrawalOrdinal,
+        withdrawalTimeLimit
+      )
 
     def accept(
       ordinal: SnapshotOrdinal,
@@ -304,7 +335,7 @@ object GlobalSnapshotAcceptanceManager {
           unexpiredCreateDelegatedStakes,
           unexpiredWithdrawalsDelegatedStaking,
           expiredWithdrawalsDelegatedStaking
-        ) = acceptDelegatedStakes(lastSnapshotContext, epochProgress)
+        ) = acceptDelegatedStakes(lastSnapshotContext, epochProgress, ordinal)
 
         DelegatedRewardsResult(
           delegatorRewardsMap,
@@ -549,7 +580,10 @@ object GlobalSnapshotAcceptanceManager {
           expiredWithdrawalsForUnlock,
           globalActiveTokenLocksByRef
         ) match {
-          case Right(tokenUnlocks) => tokenUnlocks.pure[F]
+          case Right(tokenUnlocks) =>
+            (if (ordinal >= immediateDelegatedStakeWithdrawalOrdinal)
+               GlobalSnapshotAcceptanceManager.deduplicateTokenUnlocks(tokenUnlocks)
+             else tokenUnlocks).pure[F]
           case Left(error) =>
             val orphans = expiredWithdrawalsForUnlock.flatMap {
               case (address, withdrawals) =>
@@ -862,7 +896,8 @@ object GlobalSnapshotAcceptanceManager {
 
     private def acceptDelegatedStakes(
       lastSnapshotContext: GlobalSnapshotInfo,
-      epochProgress: EpochProgress
+      epochProgress: EpochProgress,
+      ordinal: SnapshotOrdinal
     ): (
       SortedMap[Address, SortedSet[DelegatedStakeRecord]],
       SortedMap[Address, SortedSet[PendingDelegatedStakeWithdrawal]],
@@ -876,8 +911,10 @@ object GlobalSnapshotAcceptanceManager {
         SortedMap.empty[Address, SortedSet[PendingDelegatedStakeWithdrawal]]
       )
 
+      val delegatedStakeWithdrawalLimit = delegatedStakeWithdrawalTimeLimit(ordinal)
+
       def isWithdrawalExpired(withdrawalEpoch: EpochProgress): Boolean =
-        (withdrawalEpoch |+| withdrawalTimeLimit) <= epochProgress
+        (withdrawalEpoch |+| delegatedStakeWithdrawalLimit) <= epochProgress
 
       val unexpiredWithdrawals = existingWithdrawals.map {
         case (address, withdrawals) =>

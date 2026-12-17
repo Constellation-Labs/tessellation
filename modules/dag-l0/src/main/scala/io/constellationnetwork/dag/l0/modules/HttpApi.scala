@@ -169,7 +169,9 @@ sealed abstract class HttpApi[F[_]: Async: SecurityProvider: HasherSelector: Met
         storages.globalSnapshot,
         storages.node,
         delegatedStakingWithdrawalTimeLimit,
-        services.rewards.delegatedRewards
+        services.rewards.delegatedRewards,
+        sharedConfig.fieldsAddedOrdinals.immediateDelegatedStakeWithdrawal
+          .getOrElse(environment, SnapshotOrdinal.unsafeApply(Long.MaxValue))
       )
     }
   private val nodeCollateralsRoutes = HasherSelector[F].withCurrent { implicit hasher =>
