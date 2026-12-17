@@ -31,7 +31,7 @@ import io.constellationnetwork.schema.epoch.EpochProgress
 import io.constellationnetwork.schema.node.UpdateNodeParameters
 import io.constellationnetwork.schema.nodeCollateral.UpdateNodeCollateral
 import io.constellationnetwork.schema.peer.PeerId
-import io.constellationnetwork.schema.transaction.Transaction
+import io.constellationnetwork.schema.transaction.{RewardTransaction, Transaction}
 import io.constellationnetwork.security._
 import io.constellationnetwork.security.signature.Signed
 import io.constellationnetwork.security.signature.signature.SignatureProof
@@ -206,7 +206,22 @@ object GlobalSnapshotConsensusFunctions {
 
             case DelegateRewardsInput(udsar, psu, ep) =>
               if (shouldUseDelegatedRewards(lastArtifact.ordinal.next, ep)) {
-                delegatedRewards.distribute(snapshotContext, trigger, ep, faciltators, udsar, psu)
+                delegatedRewards.distribute(snapshotContext, trigger, ep, faciltators, udsar, psu).flatMap { result =>
+                  if (lastArtifact.ordinal.next < globalSnapshotAcceptanceManager.immediateDelegatedStakeWithdrawalOrdinal)
+                    result.pure[F]
+                  else if (psu.expiredWithdrawalsDelegatedStaking.isEmpty)
+                    // Nothing expires: skip hashing every active token lock. settle would return no rewards.
+                    result.copy(withdrawalRewardTxs = SortedSet.empty[RewardTransaction]).pure[F]
+                  else
+                    DelegatedStakeWithdrawalRewards
+                      .activeTokenLockRefs[F](snapshotContext)
+                      .flatMap { activeRefs =>
+                        Async[F].fromEither(
+                          DelegatedStakeWithdrawalRewards.settle(psu.expiredWithdrawalsDelegatedStaking, activeRefs)
+                        )
+                      }
+                      .map(withdrawalRewardTxs => result.copy(withdrawalRewardTxs = withdrawalRewardTxs))
+                }
               } else {
                 classicRewardsFn(lastArtifact, snapshotContext.balances, SortedSet.empty, trigger, events, None)
               }

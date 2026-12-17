@@ -52,7 +52,8 @@ object GlobalSnapshotContextFunctions {
       // todo - avoid duplication of this function here and in GlobalSnapshotConsensusFunctions
       private def acceptDelegatedStakes(
         lastSnapshotContext: GlobalSnapshotInfo,
-        epochProgress: EpochProgress
+        epochProgress: EpochProgress,
+        ordinal: SnapshotOrdinal
       )(implicit h: Hasher[F]): (
         SortedMap[Address, SortedSet[DelegatedStakeRecord]],
         SortedMap[Address, SortedSet[PendingDelegatedStakeWithdrawal]],
@@ -66,8 +67,15 @@ object GlobalSnapshotContextFunctions {
           SortedMap.empty[Address, SortedSet[PendingDelegatedStakeWithdrawal]]
         )
 
+        // Same rule as GlobalSnapshotAcceptanceManager: legacy limit below the immediate withdrawal gate, 1 epoch from it.
+        val delegatedStakeWithdrawalLimit = GlobalSnapshotAcceptanceManager.delegatedStakeWithdrawalTimeLimitFor(
+          ordinal,
+          snapshotAcceptanceManager.immediateDelegatedStakeWithdrawalOrdinal,
+          withdrawalTimeLimit
+        )
+
         def isWithdrawalExpired(withdrawalEpoch: EpochProgress): Boolean =
-          (withdrawalEpoch |+| withdrawalTimeLimit) <= epochProgress
+          (withdrawalEpoch |+| delegatedStakeWithdrawalLimit) <= epochProgress
 
         val unexpiredWithdrawals = existingWithdrawals.map {
           case (address, withdrawals) =>
@@ -187,7 +195,7 @@ object GlobalSnapshotContextFunctions {
           unexpiredCreateDelegatedStakes,
           unexpiredWithdrawalsDelegatedStaking,
           expiredWithdrawalsDelegatedStaking
-        ) = acceptDelegatedStakes(context, signedArtifact.epochProgress)
+        ) = acceptDelegatedStakes(context, signedArtifact.epochProgress, signedArtifact.ordinal)
 
         updatedCreateDelegatedStakes <- DelegatedRewardsDistributor.getUpdatedCreateDelegatedStakes(
           signedArtifact.delegateRewards.getOrElse(SortedMap.empty),
